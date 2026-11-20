@@ -1,0 +1,244 @@
+name: Validate public documentation
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-docs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Public checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check Markdown relative links
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          ROOT = Path.cwd().resolve()
+          INLINE = re.compile(r"!?\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^)\s]+)")
+          REFERENCE = re.compile(r"^\s{0,3}\[[^\]\n]+\]:\s*(<[^>\n]*>|\S+)")
+          HTML_ATTR = re.compile(r"<(?:a|img)\b[^>]*?\b(?:href|src)\s*=\s*([\"'])(.*?)\1", re.I)
+          CODESPAN = re.compile(r"`[^`\n]*`")
+
+          failures = []
+          checked = 0
+          files = 0
+
+          def targets(text):
+              fenced = False
+              fence = ""
+              for number, line in enumerate(text.splitlines(), 1):
+                  stripped = line.lstrip()
+                  if fenced:
+                      if stripped.startswith(fence):
+                          fenced = False
+                      continue
+                  if stripped.startswith("```") or stripped.startswith("~~~"):
+                      fenced = True
+                      fence = stripped[:3]
+                      continue
+                  line = CODESPAN.sub("", line)
+                  for match in INLINE.finditer(line):
+                      yield number, match.group(1)
+                  match = REFERENCE.match(line)
+                  if match:
+                      yield number, match.group(1)
+                  for match in HTML_ATTR.finditer(line):
+                      yield number, match.group(2)
+
+          for md in sorted(ROOT.rglob("*.md")):
+              if ".git" in md.parts:
+                  continue
+              files += 1
+              text = md.read_text(encoding="utf-8")
+              for number, raw in targets(text):
+                  target = raw.strip()
+                  if target.startswith("<") and target.endswith(">"):
+                      target = target[1:-1].strip()
+                  if not target or target.startswith("#") or target.startswith("//"):
+                      continue
+                  if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
+                      continue
+                  path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+                  if not path_part:
+                      continue
+                  checked += 1
+                  base = ROOT if path_part.startswith("/") else md.parent
+                  candidate = (base / path_part.lstrip("/")).resolve()
+                  try:
+                      candidate.relative_to(ROOT)
+                  except ValueError:
+                      failures.append(f"{md.relative_to(ROOT)}:{number}: target leaves the repository: {raw}")
+                      continue
+                  if not candidate.exists():
+                      failures.append(f"{md.relative_to(ROOT)}:{number}: missing target: {raw}")
+
+          if files == 0:
+              print("Markdown relative links: FAIL (no Markdown files found)")
+              sys.exit(1)
+          if failures:
+              print("\n".join(failures))
+              print(f"Markdown relative links: FAIL ({len(failures)} of {checked} targets)")
+              sys.exit(1)
+          print(f"Markdown relative links: OK ({checked} targets in {files} files)")
+          PY
+
+      - name: Validate SVG safety
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          ROOT = Path.cwd().resolve()
+          URL_IN_VALUE = re.compile(r"url\(\s*(['\"]?)([^)'\"]+)\1\s*\)", re.I)
+          failures = []
+          files = 0
+
+          for svg in sorted(ROOT.rglob("*.svg")):
+              if ".git" in svg.parts:
+                  continue
+              files += 1
+              name = svg.relative_to(ROOT)
+              try:
+                  root = ET.parse(svg).getroot()
+              except ET.ParseError as error:
+                  failures.append(f"{name}: not well-formed XML: {error}")
+                  continue
+              for element in root.iter():
+                  tag = str(element.tag).rsplit("}", 1)[-1].lower()
+                  if tag == "script":
+                      failures.append(f"{name}: script element is not allowed")
+                  for attr, value in element.attrib.items():
+                      local = attr.rsplit("}", 1)[-1].lower()
+                      if local.startswith("on"):
+                          failures.append(f"{name}: event-handler attribute {local} is not allowed")
+                      if local == "href" and not value.strip().startswith("#"):
+                          failures.append(f"{name}: external href is not allowed")
+                      for match in URL_IN_VALUE.finditer(value):
+                          reference = match.group(2).strip()
+                          if not reference.startswith("#"):
+                              failures.append(f"{name}: external url() reference is not allowed")
+                  if tag == "style":
+                      body = "".join(element.itertext())
+                      if "@import" in body.lower():
+                          failures.append(f"{name}: CSS @import is not allowed")
+                      for match in URL_IN_VALUE.finditer(body):
+                          reference = match.group(2).strip()
+                          if not reference.startswith("#"):
+                              failures.append(f"{name}: external CSS url() reference is not allowed")
+
+          if files == 0:
+              print("SVG safety: FAIL (no SVG files found)")
+              sys.exit(1)
+          if failures:
+              print("\n".join(failures))
+              print(f"SVG safety: FAIL ({len(failures)} issue(s) in {files} files)")
+              sys.exit(1)
+          print(f"SVG safety: OK ({files} files)")
+          PY
+
+      - name: Scan for disclosure-sensitive content
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          ROOT = Path.cwd().resolve()
+
+          rules = [
+              (
+                  "private IPv4 address",
+                  re.compile(
+                      r"(?<![\d.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+                      r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+                      r"|192\.168\.\d{1,3}\.\d{1,3}"
+                      r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})"
+                      r"(?![\d.])"
+                  ),
+              ),
+              ("Kubernetes API port", re.compile(":" + "6443" + r"(?!\d)")),
+              ("application service port", re.compile(":" + "8123" + r"(?!\d)")),
+              (
+                  "private DNS suffix",
+                  re.compile(
+                      r"\." + r"(?:" + "internal" + "|" + "lan" + "|" + "home" + r"\." + "arpa" + r")(?![\w-])",
+                      re.I,
+                  ),
+              ),
+              ("proposed tenant identifier", re.compile(r"(?<![\w-])" + "b" + "qb" + r"(?![\w-])", re.I)),
+              ("private product name", re.compile(r"(?<![\w-])" + "tw" + "enty" + r"(?![\w-])", re.I)),
+              ("tenant namespace prefix", re.compile(r"(?<![\w-])" + "ten" + "ant" + "-", re.I)),
+              (
+                  "private key header",
+                  re.compile("-" * 5 + "BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?" + "-" * 5),
+              ),
+              (
+                  "private repository URL",
+                  re.compile(
+                      r"github\.com/" + "netspelunker/" + r"(?!\.github(?:[/#?\s)\]\"',;:]|$))[A-Za-z0-9_.-]+",
+                      re.I,
+                  ),
+              ),
+          ]
+
+          vendor_terms = ["net" + "bird", "infis" + "ical", "opn" + "sense", "prox" + "mox", "ta" + "los"]
+          hostname = re.compile(
+              r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})\b"
+              r"|\b[a-z][a-z0-9]*(?:-[a-z0-9]+)+\b",
+              re.I,
+          )
+          file_extensions = (".md", ".yml", ".yaml", ".svg", ".json", ".py", ".txt")
+
+          def vendor_hostname(line):
+              low = line.lower()
+              if not any(term in low for term in vendor_terms):
+                  return False
+              for match in hostname.finditer(line):
+                  if not match.group(0).lower().endswith(file_extensions):
+                      return True
+              return False
+
+          failures = []
+          files = 0
+          for path in sorted(ROOT.rglob("*")):
+              if not path.is_file() or ".git" in path.parts:
+                  continue
+              files += 1
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  failures.append(f"{path.relative_to(ROOT)}: file is not UTF-8 text")
+                  continue
+              for number, line in enumerate(text.splitlines(), 1):
+                  for label, pattern in rules:
+                      if pattern.search(line):
+                          failures.append(f"{path.relative_to(ROOT)}:{number}: {label}")
+                  if vendor_hostname(line):
+                      failures.append(f"{path.relative_to(ROOT)}:{number}: private access vendor beside a hostname")
+
+          if failures:
+              print("\n".join(failures))
+              print(f"Disclosure scan: FAIL ({len(failures)} issue(s) in {files} files)")
+              sys.exit(1)
+          print(f"Disclosure scan: OK ({files} files)")
+          PY
